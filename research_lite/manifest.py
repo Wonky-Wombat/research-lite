@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 if TYPE_CHECKING:
     import numpy as np
@@ -314,6 +315,17 @@ class IngestionManifest:
         )
         self._connection.commit()
 
+    @property
+    def index_revision(self) -> str | None:
+        return self.state_value("index_revision")
+
+    def _commit_index_change(self, *, changed: bool = True) -> None:
+        """Publish the new revision in the same transaction as the indexed data."""
+        if changed:
+            self.set_state_value("index_revision", uuid4().hex)
+        else:
+            self._connection.commit()
+
     def add_chunks(self, embedded_documents: list[EmbeddedDocument]) -> None:
         """Store chunk text, citation fields, and float32 vectors."""
         import numpy as np
@@ -336,7 +348,7 @@ class IngestionManifest:
                 "INSERT INTO vectors(id, vector) VALUES (?, ?)",
                 (cursor.lastrowid, np.asarray(embedded.vector, dtype=np.float32).tobytes()),
             )
-        self._connection.commit()
+        self._commit_index_change(changed=bool(embedded_documents))
 
     def delete_chunks(self, paths: list[Path]) -> int:
         """Delete every chunk that belongs to the given source paths."""
@@ -346,21 +358,21 @@ class IngestionManifest:
                 "DELETE FROM chunks WHERE source_path = ?", (_canonical_path(path),)
             )
             deleted += cursor.rowcount
-        self._connection.commit()
+        self._commit_index_change(changed=bool(deleted))
         return deleted
 
     def clear_chunks(self) -> None:
         """Delete every stored chunk before a full rebuild."""
         self._connection.execute("DELETE FROM vectors")
         self._connection.execute("DELETE FROM chunks")
-        self._connection.commit()
+        self._commit_index_change()
 
     def set_chunk_title(self, path: Path, title: str) -> None:
         """Change the display title stored with a source's chunks."""
         self._connection.execute(
             "UPDATE chunks SET title = ? WHERE source_path = ?", (title, _canonical_path(path))
         )
-        self._connection.commit()
+        self._commit_index_change()
 
     def chunk_count(self) -> int:
         """Return the number of stored chunks."""

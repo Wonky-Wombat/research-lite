@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from typing import TYPE_CHECKING, Any
 
 from research_lite import sync_job
@@ -45,28 +46,31 @@ class Tools:
     def __init__(self, library_root: Path) -> None:
         self.root = resolve_library_root(library_root)
         self._index: LibraryIndex | None = None
+        self._revision: str | None = None
         self._parts: tuple[EmbeddingService, CrossEncoderReranker] | None = None
         self._sessions: dict[str, LibraryQuerySession] = {}
 
     def _library(self) -> LibraryIndex:
-        """The index and the two models, loaded once and shared by every mode."""
+        from research_lite.vectorstore import LibraryIndex
+
+        with closing(IngestionManifest.open(self.root)) as manifest:
+            revision = manifest.index_revision
+        if self._index is None or self._revision != revision:
+            self._index = LibraryIndex.load(self.root)
+            self._revision = revision
+            self._sessions.clear()
+        return self._index
+
+    def _session(self, mode: RetrievalMode) -> LibraryQuerySession:
+        index = self._library()
         if self._parts is None:
             from research_lite.embedding.embedding_builder import (
                 build_default_embedding_service,
             )
             from research_lite.retrieval import CrossEncoderReranker
-            from research_lite.vectorstore import LibraryIndex
 
-            self._index = LibraryIndex.load(self.root)
             self._parts = (build_default_embedding_service(), CrossEncoderReranker())
-        assert self._index is not None
-        return self._index
-
-    def _session(self, mode: RetrievalMode) -> LibraryQuerySession:
-        """One session per mode, so two calls in flight cannot see each other's setting."""
         if mode not in self._sessions:
-            index = self._library()
-            assert self._parts is not None
             service, reranker = self._parts
             self._sessions[mode] = LibraryQuerySession(
                 index,
