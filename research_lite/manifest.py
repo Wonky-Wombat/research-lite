@@ -13,7 +13,8 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
@@ -141,6 +142,7 @@ class IngestionManifest:
     def __init__(self, state_dir: Path, connection: sqlite3.Connection) -> None:
         self._state_dir = state_dir
         self._connection = connection
+        self._in_transaction = False
 
     @property
     def state_dir(self) -> Path:
@@ -233,6 +235,21 @@ class IngestionManifest:
         """Close the underlying SQLite connection."""
         self._connection.close()
 
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Read one snapshot or publish a group of changes together."""
+        self._connection.execute("BEGIN")
+        self._in_transaction = True
+        try:
+            with self._connection:
+                yield
+        finally:
+            self._in_transaction = False
+
+    def _commit(self) -> None:
+        if not self._in_transaction:
+            self._connection.commit()
+
     def get_source(self, path: str | Path) -> SourceRecord | None:
         """Return the existing record for a source path, if any."""
         row = self._connection.execute(
@@ -285,7 +302,7 @@ class IngestionManifest:
                 now,
             ),
         )
-        self._connection.commit()
+        self._commit()
 
     def record_refresh_failure(
         self,
@@ -313,7 +330,7 @@ class IngestionManifest:
             "last_refresh_error = excluded.last_refresh_error" + forget_indexed_version,
             (_canonical_path(path), source_id, now, error_message),
         )
-        self._connection.commit()
+        self._commit()
 
     @property
     def index_revision(self) -> str | None:
@@ -324,7 +341,28 @@ class IngestionManifest:
         if changed:
             self.set_state_value("index_revision", uuid4().hex)
         else:
-            self._connection.commit()
+            self._commit()
+
+    def chunk_batches(self, size: int = 128) -> Iterator[list[tuple[int, str]]]:
+        """Stream text without loading the old vectors or touching source files."""
+        cursor = self._connection.execute("SELECT id, text FROM chunks ORDER BY id")
+        cursor.row_factory = None
+        while rows := cursor.fetchmany(size):
+            yield rows
+
+    def replace_vectors(self, vectors: Sequence[tuple[int, list[float]]]) -> None:
+        """Replace only the dense vectors, preserving citation and FTS row IDs."""
+        import numpy as np
+
+        self._connection.executemany(
+            "INSERT INTO vectors(id, vector) VALUES (?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET vector = excluded.vector",
+            (
+                (row_id, np.asarray(vector, dtype=np.float32).tobytes())
+                for row_id, vector in vectors
+            ),
+        )
+        self._commit_index_change(changed=bool(vectors))
 
     def add_chunks(self, embedded_documents: list[EmbeddedDocument]) -> None:
         """Store chunk text, citation fields, and float32 vectors."""
@@ -377,6 +415,17 @@ class IngestionManifest:
     def chunk_count(self) -> int:
         """Return the number of stored chunks."""
         return int(self._connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+
+    def vectors_match(self, dimensions: int) -> bool:
+        """Check float32 widths and coverage without reading vector contents into Python."""
+        return (
+            self._connection.execute(
+                "SELECT 1 FROM chunks LEFT JOIN vectors USING (id) "
+                "WHERE vector IS NULL OR length(vector) != ? LIMIT 1",
+                (dimensions * 4,),
+            ).fetchone()
+            is None
+        )
 
     def sources_containing(self, terms: Sequence[str]) -> list[str]:
         """The documents whose body text holds every one of these words.
@@ -470,9 +519,22 @@ class IngestionManifest:
         ids = [int(row[0]) for row in rows]
         if not documents:
             return ids, documents, np.zeros((0, 0), dtype=np.float32)
-        cursor = self._connection.execute("SELECT vector FROM vectors ORDER BY id")
+        cursor = self._connection.execute(
+            "SELECT vector FROM chunks LEFT JOIN vectors USING (id) ORDER BY chunks.id"
+        )
         cursor.row_factory = None
-        vectors = np.frombuffer(b"".join(row[0] for row in cursor), dtype=np.float32)
+        blobs: list[bytes] = [row[0] for row in cursor]
+        width = len(blobs[0]) if blobs and blobs[0] else 0
+        if (
+            not width
+            or width % 4
+            or len(blobs) != len(ids)
+            or any(blob is None or len(blob) != width for blob in blobs)
+        ):
+            raise RuntimeError(
+                "Missing or inconsistent vectors. Run `researchlite library sync` to repair them."
+            )
+        vectors = np.frombuffer(b"".join(blobs), dtype=np.float32)
         return ids, documents, vectors.reshape(len(documents), -1)
 
     def remove_source(self, path: str | Path) -> None:
@@ -480,7 +542,7 @@ class IngestionManifest:
         self._connection.execute(
             "DELETE FROM sources WHERE canonical_path = ?", (_canonical_path(path),)
         )
-        self._connection.commit()
+        self._commit()
 
     def set_state_value(self, key: str, value: str) -> None:
         """Store a manifest-wide state value."""
@@ -489,7 +551,7 @@ class IngestionManifest:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
-        self._connection.commit()
+        self._commit()
 
     def state_value(self, key: str) -> str | None:
         """Return a manifest-wide state value, if present."""

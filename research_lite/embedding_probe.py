@@ -40,14 +40,26 @@ def decode(payload: str | None) -> list[float] | None:
         return None
     try:
         parsed = json.loads(payload)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(parsed, list) or not parsed:
         return None
     try:
-        return [float(value) for value in parsed]
-    except (TypeError, ValueError):
+        vector = [float(value) for value in parsed]
+    except (TypeError, ValueError, OverflowError):
         return None
+    return vector if all(map(math.isfinite, vector)) and any(vector) else None
+
+
+def measure(service: EmbedsQueries) -> list[float]:
+    """Fail before writing if the model cannot produce a usable probe."""
+    try:
+        vector = service.embed_query(PROBE_TEXT)
+    except Exception as exc:
+        raise RuntimeError(f"Could not check the embedding model: {exc}") from exc
+    if not any(vector) or not all(map(math.isfinite, vector)):
+        raise RuntimeError("The embedding model returned an invalid probe.")
+    return vector
 
 
 def drifted(recorded: Sequence[float] | None, current: Sequence[float]) -> bool:
@@ -70,10 +82,7 @@ WARNING = (
 
 def drift_warning(recorded: str | None, embedding_service: EmbedsQueries) -> str | None:
     """The notice to show before querying, or None when the spaces still agree."""
-    if decode(recorded) is None:
-        return None
-    try:
-        current = embedding_service.embed_query(PROBE_TEXT)
-    except Exception:  # noqa: BLE001 - the query path reports its own failure
-        return None
-    return WARNING if drifted(decode(recorded), current) else None
+    baseline = decode(recorded)
+    if baseline is None:
+        return "Unknown embedding model. Run `researchlite library sync` to verify the index."
+    return WARNING if drifted(baseline, measure(embedding_service)) else None

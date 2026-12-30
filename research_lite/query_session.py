@@ -11,9 +11,10 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING
 
-from research_lite import Document
+from research_lite import Document, embedding_probe
 from research_lite.chunk_kind import BODY
 from research_lite.citations import citation_number_by_source, page_label, page_number
 from research_lite.embedding import EmbeddingService
@@ -41,6 +42,7 @@ class QueryOutcome:
     reranker_unavailable: bool = False
     best_score: float | None = None
     scores: tuple[float, ...] = ()
+    embedding_warning: str | None = None
 
     @property
     def weak_match(self) -> bool:
@@ -86,6 +88,8 @@ class QueryOutcome:
     def warnings(self) -> list[str]:
         """Return the notices a caller should repeat to the user."""
         warnings = []
+        if self.embedding_warning:
+            warnings.append(self.embedding_warning)
         if self.reranker_unavailable:
             warnings.append("Reranker unavailable; used hybrid retrieval.")
         if self.weak_match:
@@ -168,6 +172,7 @@ class LibraryQuerySession:
         reranker: CrossEncoderReranker | None = None,
     ) -> None:
         self._embedding_service = embedding_service
+        self._probe = index.probe
         self._retrieval_mode = retrieval_mode
         self._top_k = max(1, top_k)
         self._candidate_k = max(1, candidate_k)
@@ -176,6 +181,10 @@ class LibraryQuerySession:
             rrf_constant=rrf_constant,
             reranker=reranker,
         )
+
+    @cached_property
+    def _embedding_warning(self) -> str | None:
+        return embedding_probe.drift_warning(self._probe, self._embedding_service)
 
     def query(self, question: str, *, top_k: int | None = None) -> QueryOutcome:
         """Retrieve evidence for a question."""
@@ -199,12 +208,18 @@ class LibraryQuerySession:
                 k=k,
                 candidate_k=self._candidate_k,
             )
-            return QueryOutcome(documents, retrieval_mode="hybrid", reranker_unavailable=True)
+            return QueryOutcome(
+                documents,
+                retrieval_mode="hybrid",
+                reranker_unavailable=True,
+                embedding_warning=self._embedding_warning,
+            )
         return QueryOutcome(
             documents,
             retrieval_mode=self._retrieval_mode,
             best_score=best_score,
             scores=tuple(scores),
+            embedding_warning=self._embedding_warning,
         )
 
 

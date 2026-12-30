@@ -46,7 +46,6 @@ class Tools:
     def __init__(self, library_root: Path) -> None:
         self.root = resolve_library_root(library_root)
         self._index: LibraryIndex | None = None
-        self._revision: str | None = None
         self._parts: tuple[EmbeddingService, CrossEncoderReranker] | None = None
         self._sessions: dict[str, LibraryQuerySession] = {}
 
@@ -55,9 +54,11 @@ class Tools:
 
         with closing(IngestionManifest.open(self.root)) as manifest:
             revision = manifest.index_revision
-        if self._index is None or self._revision != revision:
-            self._index = LibraryIndex.load(self.root)
-            self._revision = revision
+        if self._index is None or self._index.revision != revision:
+            index = LibraryIndex.load(self.root)
+            if self._index is not None and self._index.probe != index.probe:
+                self._parts = None
+            self._index = index
             self._sessions.clear()
         return self._index
 
@@ -163,6 +164,7 @@ class Tools:
         payload = {
             "job_id": state.job_id,
             "phase": state.phase,
+            "progress_unit": "chunks" if state.total and not state.file else "files",
             "file": state.file,
             "index": state.index,
             "total": state.total,
@@ -171,6 +173,7 @@ class Tools:
             "indexed": state.indexed,
             "failed": state.failed,
             "added_chunks": state.added_chunks,
+            "reembedded_chunks": state.reembedded_chunks,
             "error": state.error,
         }
         return _summarise(payload), payload
@@ -270,9 +273,9 @@ def definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "sync_start",
-            "title": "Index new or changed files",
+            "title": "Synchronize the library",
             "description": (
-                "Pick up files added or changed since the last index. Returns at once with "
+                "Sync file changes and rebuild vectors if the embedding model changed. Returns "
                 "a job_id; indexing a hundred documents takes minutes. Poll sync_status."
             ),
             "inputSchema": {"type": "object", "additionalProperties": False},

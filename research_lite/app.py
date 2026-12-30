@@ -20,7 +20,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from research_lite import embedding_probe
 from research_lite.defaults import DEFAULT_EMBEDDING_MODEL, DEFAULT_RERANKER_MODEL
 from research_lite.library_registry import (
     LibraryRegistry,
@@ -50,27 +49,7 @@ def load_persisted_library(
     """Load a synchronized library's chunks without re-embedding them."""
     from research_lite.vectorstore import LibraryIndex
 
-    manifest = IngestionManifest.open(library_root)
-    try:
-        recorded_config_fingerprint = manifest.state_value("config_fingerprint")
-        chunk_count = manifest.chunk_count()
-    finally:
-        manifest.close()
-
-    if recorded_config_fingerprint != current_config_fingerprint:
-        msg = (
-            f"Library at '{library_root}' was indexed with different embedding or chunking "
-            "settings. Run `researchlite library sync` with the settings used to query it."
-        )
-        raise RuntimeError(msg)
-
-    if not chunk_count:
-        msg = (
-            f"No indexed chunks found in '{library_root}'. "
-            "Run `researchlite library sync` before querying this library."
-        )
-        raise FileNotFoundError(msg)
-    return LibraryIndex.load(library_root)
+    return LibraryIndex.load(library_root, expected_config=current_config_fingerprint)
 
 
 def _initialize_library_if_needed(library_root: Path, *, current_config_fingerprint: str) -> bool:
@@ -101,6 +80,8 @@ def _print_refresh_result(result: RefreshResult) -> None:
         f"chunks_added={result.added_chunks}, "
         f"chunks_removed={result.deleted_chunks}."
     )
+    if result.reembedded_chunks:
+        print(f"Re-embedded {result.reembedded_chunks} stored chunks.")
     for refresh_failure in plan.failed:
         print(f"  Inspection failed: {refresh_failure.path}: {refresh_failure.reason}")
     for source_file in result.failed_sources:
@@ -126,7 +107,10 @@ def _progress_printer() -> Callable[[RefreshProgress], None] | None:
         eta = ""
         if share > 0.05 and elapsed > 1.0:
             eta = f"  ETA {_format_eta(elapsed / share - elapsed)}"
-        line = f"Indexing {progress.index}/{progress.total}  {progress.source.name}{eta}"
+        if progress.source is None:
+            line = f"Re-embedding stored chunks: {progress.index}/{progress.total}"
+        else:
+            line = f"Indexing {progress.index}/{progress.total}  {progress.source.name}{eta}"
         sys.stderr.write(f"\r{line[:PROGRESS_WIDTH]:<{PROGRESS_WIDTH}}")
         sys.stderr.flush()
 
@@ -562,7 +546,10 @@ def _run() -> None:
     if selected_library_name is not None:
         select_library(selected_library_name)
     if args.overview is not None:
-        _print_overview(library_root, args)
+        try:
+            _print_overview(library_root, args)
+        except RuntimeError as exc:
+            parser.error(str(exc))
         return
     if args.context:
         _print_context(parser, library_root, args)
@@ -584,15 +571,6 @@ def _run() -> None:
     except (FileNotFoundError, RuntimeError) as exc:
         parser.error(str(exc))
 
-    manifest = IngestionManifest.open(library_root)
-    try:
-        recorded_probe = manifest.state_value(embedding_probe.STATE_KEY)
-    finally:
-        manifest.close()
-    notice = embedding_probe.drift_warning(recorded_probe, service)
-    if notice:
-        print(notice, file=sys.stderr)
-
     retrieval_mode: RetrievalMode = args.retrieval_mode
     reranker = (
         CrossEncoderReranker(
@@ -613,11 +591,23 @@ def _run() -> None:
         rrf_constant=args.rrf_constant,
         reranker=reranker,
     )
-    if args.files:
+    if not args.json and not args.files:
+        print(f"Running {retrieval_mode} search for query: {args.query!r}")
+    try:
         outcome = session.query(args.query)
-        if args.json:
-            print(json.dumps(outcome.as_sources_json(args.query), ensure_ascii=False))
-            return
+    except RuntimeError as exc:
+        parser.error(str(exc))
+    if args.json:
+        payload = (
+            outcome.as_sources_json(args.query)
+            if args.files
+            else outcome.as_evidence_json(args.query)
+        )
+        print(json.dumps(payload, ensure_ascii=False))
+        return
+    for warning in outcome.warnings():
+        print(warning, file=sys.stderr)
+    if args.files:
         matches = outcome.matching_sources()
         if not matches:
             print("No matching files found.")
@@ -627,16 +617,7 @@ def _run() -> None:
             print(line)
         return
 
-    if args.json:
-        payload = session.query(args.query).as_evidence_json(args.query)
-        print(json.dumps(payload, ensure_ascii=False))
-        return
-
-    print(f"Running {retrieval_mode} search for query: {args.query!r}")
-    outcome = session.query(args.query)
     results = outcome.documents
-    for warning in outcome.warnings():
-        print(warning)
     if not results:
         print("No results returned from retrieval.")
     else:

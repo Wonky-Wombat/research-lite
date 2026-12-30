@@ -58,6 +58,15 @@ def plan_library_refresh(
     configuration_changed = (
         recorded_fingerprint is not None and recorded_fingerprint != current_config_fingerprint
     )
+    if configuration_changed and any(
+        record.has_indexed_content
+        and Path(path).suffix.lower().lstrip(".") not in normalized_extensions
+        for path, record in recorded_sources.items()
+    ):
+        raise RuntimeError(
+            "Index settings changed. Run `researchlite library sync` without --ext "
+            "to rebuild all indexed file types together."
+        )
     pdf_reader_changed = manifest.state_value("pdf_reader") != PDF_READER
     plan = RefreshPlan(configuration_changed=configuration_changed)
     seen_paths: set[str] = set()

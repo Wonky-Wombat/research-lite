@@ -47,6 +47,7 @@ class JobState:
     indexed: int = 0
     failed: int = 0
     added_chunks: int = 0
+    reembedded_chunks: int = 0
     error: str = ""
 
     @property
@@ -88,7 +89,10 @@ def start(
                 return
             _live[job_id] = replace(
                 current,
-                file=progress.source.name,
+                file=progress.source.name if progress.source else "",
+                reembedded_chunks=progress.index
+                if progress.source is None
+                else current.reembedded_chunks,
                 index=progress.index,
                 total=progress.total,
                 done_bytes=progress.done_bytes,
@@ -115,6 +119,7 @@ def start(
                 indexed=len(result.indexed_sources),
                 failed=len(result.failed_sources),
                 added_chunks=result.added_chunks,
+                reembedded_chunks=result.reembedded_chunks,
             )
         # recorded before the in-process state, so that a caller elsewhere never sees this
         # job finished here while the manifest still says it is running
